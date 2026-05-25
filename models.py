@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+import json
 from enum import Enum
 import logging
 import os
@@ -27,6 +28,11 @@ from helpers.rate_limiter import RateLimiter
 from helpers.tokens import approximate_tokens
 from helpers import dirty_json
 from helpers.extension import extensible  # extensible: allows plugins to intercept get_api_key()
+from helpers.model_output import (
+    ModelOutputStreamState,
+    apply_structured_output_kwargs,
+    parse_tool_request,
+)
 
 from langchain_core.language_models.chat_models import SimpleChatModel
 from langchain_core.outputs.chat_generation import ChatGenerationChunk
@@ -93,106 +99,43 @@ class ChatChunk(TypedDict):
     reasoning_delta: str
 
 class ChatGenerationResult:
-    """Chat generation result object"""
-    def __init__(self, chunk: ChatChunk|None = None):
-        self.reasoning = ""
-        self.response = ""
-        self.thinking = False
-        self.thinking_tag = ""
-        self.unprocessed = ""
-        self.native_reasoning = False
-        self.thinking_pairs = [("<think>", "</think>"), ("<reasoning>", "</reasoning>")]
+    """Chat generation result object.
+
+    Public compatibility wrapper around the model-output stream state. Keeping
+    this class name avoids changing existing call sites while centralizing
+    reasoning/content separation in helpers.model_output.
+    """
+
+    def __init__(self, chunk: ChatChunk | None = None):
+        self._state = ModelOutputStreamState()
         if chunk:
             self.add_chunk(chunk)
 
+    @property
+    def reasoning(self) -> str:
+        return self._state.reasoning
+
+    @reasoning.setter
+    def reasoning(self, value: str) -> None:
+        self._state.reasoning = value or ""
+
+    @property
+    def response(self) -> str:
+        return self._state.response
+
+    @response.setter
+    def response(self, value: str) -> None:
+        self._state.response = value or ""
+
+    @property
+    def unprocessed(self) -> str:
+        return self._state.reasoning_parser.unprocessed
+
     def add_chunk(self, chunk: ChatChunk) -> ChatChunk:
-        if chunk["reasoning_delta"]:
-            self.native_reasoning = True
-
-        # if native reasoning detection works, there's no need to worry about thinking tags
-        if self.native_reasoning:
-            processed_chunk = ChatChunk(response_delta=chunk["response_delta"], reasoning_delta=chunk["reasoning_delta"])
-        else:
-            # if the model outputs thinking tags, we ned to parse them manually as reasoning
-            processed_chunk = self._process_thinking_chunk(chunk)
-
-        self.reasoning += processed_chunk.get("reasoning_delta", "")
-        self.response += processed_chunk.get("response_delta", "")
-
-        return processed_chunk
-
-    def _process_thinking_chunk(self, chunk: ChatChunk) -> ChatChunk:
-        response_delta = self.unprocessed + chunk["response_delta"]
-        self.unprocessed = ""
-        return self._process_thinking_tags(response_delta, chunk["reasoning_delta"])
-
-    def _process_thinking_tags(self, response: str, reasoning: str) -> ChatChunk:
-        if self.thinking:
-            close_pos = response.find(self.thinking_tag)
-            if close_pos != -1:
-                reasoning += response[:close_pos]
-                response = response[close_pos + len(self.thinking_tag):]
-                self.thinking = False
-                self.thinking_tag = ""
-            else:
-                if self._is_partial_closing_tag(response):
-                    self.unprocessed = response
-                    response = ""
-                else:
-                    reasoning += response
-                    response = ""
-        else:
-            for opening_tag, closing_tag in self.thinking_pairs:
-                if response.startswith(opening_tag):
-                    response = response[len(opening_tag):]
-                    self.thinking = True
-                    self.thinking_tag = closing_tag
-
-                    close_pos = response.find(closing_tag)
-                    if close_pos != -1:
-                        reasoning += response[:close_pos]
-                        response = response[close_pos + len(closing_tag):]
-                        self.thinking = False
-                        self.thinking_tag = ""
-                    else:
-                        if self._is_partial_closing_tag(response):
-                            self.unprocessed = response
-                            response = ""
-                        else:
-                            reasoning += response
-                            response = ""
-                    break
-                elif len(response) < len(opening_tag) and self._is_partial_opening_tag(response, opening_tag):
-                    self.unprocessed = response
-                    response = ""
-                    break
-
-        return ChatChunk(response_delta=response, reasoning_delta=reasoning)
-
-    def _is_partial_opening_tag(self, text: str, opening_tag: str) -> bool:
-        for i in range(1, len(opening_tag)):
-            if text == opening_tag[:i]:
-                return True
-        return False
-
-    def _is_partial_closing_tag(self, text: str) -> bool:
-        if not self.thinking_tag or not text:
-            return False
-        max_check = min(len(text), len(self.thinking_tag) - 1)
-        for i in range(1, max_check + 1):
-            if text.endswith(self.thinking_tag[:i]):
-                return True
-        return False
+        return self._state.add_chunk(chunk)
 
     def output(self) -> ChatChunk:
-        response = self.response
-        reasoning = self.reasoning
-        if self.unprocessed:
-            if reasoning and not response:
-                reasoning += self.unprocessed
-            else:
-                response += self.unprocessed
-        return ChatChunk(response_delta=response, reasoning_delta=reasoning)
+        return self._state.output()
 
 
 rate_limiters: dict[str, RateLimiter] = {}
@@ -396,7 +339,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
         apply_rate_limiter_sync(self.a0_model_conf, str(msgs))
 
         # Call the model
-        call_kwargs = _without_stream_kwarg({**self.kwargs, **kwargs})
+        call_kwargs = _prepare_chat_call_kwargs({**self.kwargs, **kwargs})
         resp = completion(
             model=self.model_name, messages=msgs, stop=stop, **call_kwargs
         )
@@ -421,7 +364,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
         apply_rate_limiter_sync(self.a0_model_conf, str(msgs))
 
         result = ChatGenerationResult()
-        call_kwargs = _without_stream_kwarg({**self.kwargs, **kwargs})
+        call_kwargs = _prepare_chat_call_kwargs({**self.kwargs, **kwargs})
 
         for chunk in completion(
             model=self.model_name,
@@ -453,7 +396,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
         await apply_rate_limiter(self.a0_model_conf, str(msgs))
 
         result = ChatGenerationResult()
-        call_kwargs = _without_stream_kwarg({**self.kwargs, **kwargs})
+        call_kwargs = _prepare_chat_call_kwargs({**self.kwargs, **kwargs})
 
         response = await acompletion(
             model=self.model_name,
@@ -507,7 +450,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
         )
 
         # Prepare call kwargs and retry config (strip A0-only params before calling LiteLLM)
-        call_kwargs: dict[str, Any] = _without_stream_kwarg({**self.kwargs, **kwargs})
+        call_kwargs: dict[str, Any] = _prepare_chat_call_kwargs({**self.kwargs, **kwargs})
         max_retries: int = int(call_kwargs.pop("a0_retry_attempts", 2))
         retry_delay_s: float = float(call_kwargs.pop("a0_retry_delay_seconds", 1.5))
         stream = reasoning_callback is not None or response_callback is not None or tokens_callback is not None
@@ -736,29 +679,42 @@ def _get_litellm_embedding(
     )
 
 
+def _field(value: Any, name: str, default: Any = None) -> Any:
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
 def _parse_chunk(chunk: Any) -> ChatChunk:
-    delta = chunk["choices"][0].get("delta", {})
-    message = chunk["choices"][0].get("message", {}) or chunk["choices"][0].get(
-        "model_extra", {}
-    ).get("message", {})
-    response_delta = (
-        delta.get("content", "")
-        if isinstance(delta, dict)
-        else getattr(delta, "content", "")
-    ) or (
-        message.get("content", "")
-        if isinstance(message, dict)
-        else getattr(message, "content", "")
-    ) or ""
+    choice = chunk["choices"][0]
+    delta = _field(choice, "delta", {}) or {}
+    message = _field(choice, "message", {}) or _field(_field(choice, "model_extra", {}) or {}, "message", {}) or {}
+
+    response_delta = _field(delta, "content", "") or _field(message, "content", "") or ""
     reasoning_delta = (
-        delta.get("reasoning_content", "")
-        if isinstance(delta, dict)
-        else getattr(delta, "reasoning_content", "")
-    ) or (
-        message.get("reasoning_content", "")
-        if isinstance(message, dict)
-        else getattr(message, "reasoning_content", "")
-    ) or ""
+        _field(delta, "reasoning_content", "")
+        or _field(message, "reasoning_content", "")
+        or _field(delta, "reasoning", "")
+        or _field(message, "reasoning", "")
+        or ""
+    )
+
+    if not response_delta:
+        for candidate in (delta, message):
+            provider_tool_shape = {
+                "tool_calls": _field(candidate, "tool_calls"),
+                "function_call": _field(candidate, "function_call"),
+            }
+            if provider_tool_shape["tool_calls"] is None:
+                provider_tool_shape.pop("tool_calls")
+            if provider_tool_shape["function_call"] is None:
+                provider_tool_shape.pop("function_call")
+            if not provider_tool_shape:
+                continue
+            request = parse_tool_request(provider_tool_shape)
+            if request is not None:
+                response_delta = json.dumps(request.as_dict(), ensure_ascii=False)
+                break
 
     return ChatChunk(reasoning_delta=reasoning_delta, response_delta=response_delta)
 
@@ -766,6 +722,23 @@ def _parse_chunk(chunk: Any) -> ChatChunk:
 def _without_stream_kwarg(kwargs: dict[str, Any]) -> dict[str, Any]:
     kwargs.pop("stream", None)
     return kwargs
+
+
+def _prepare_chat_call_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Strip A0-only call options and apply neutral structured-output hints.
+
+    `a0_structured_output` is the preferred internal key. `structured_output` is
+    accepted as a convenience alias. Existing provider-native `response_format`
+    still wins inside apply_structured_output_kwargs().
+    """
+
+    call_kwargs = _without_stream_kwarg(dict(kwargs))
+    structured_spec = call_kwargs.pop("a0_structured_output", None)
+    if structured_spec is None:
+        structured_spec = call_kwargs.pop("structured_output", None)
+    else:
+        call_kwargs.pop("structured_output", None)
+    return apply_structured_output_kwargs(call_kwargs, structured_spec)
 
 
 
