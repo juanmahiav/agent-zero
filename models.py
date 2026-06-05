@@ -597,6 +597,17 @@ class LiteLLMEmbeddingWrapper(Embeddings):
     model_name: str
     kwargs: dict = {}
     a0_model_conf: Optional[ModelConfig] = None
+    # Ollama embedding endpoints can reject or stall on oversized inputs.
+    # Keep this conservative and override with A0_EMBEDDING_MAX_CHARS if needed.
+    max_input_chars: int = int(os.getenv("A0_EMBEDDING_MAX_CHARS", "8192"))
+
+    def _truncate_text(self, text: str) -> str:
+        if self.max_input_chars > 0 and len(text) > self.max_input_chars:
+            return text[: self.max_input_chars]
+        return text
+
+    def _truncate_texts(self, texts: List[str]) -> List[str]:
+        return [self._truncate_text(text) for text in texts]
 
     def __init__(
         self,
@@ -612,6 +623,7 @@ class LiteLLMEmbeddingWrapper(Embeddings):
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         # Apply rate limiting if configured
         apply_rate_limiter_sync(self.a0_model_conf, " ".join(texts))
+        texts = self._truncate_texts(texts)
 
         resp = embedding(model=self.model_name, input=texts, **self.kwargs)
         return [
@@ -622,6 +634,7 @@ class LiteLLMEmbeddingWrapper(Embeddings):
     def embed_query(self, text: str) -> List[float]:
         # Apply rate limiting if configured
         apply_rate_limiter_sync(self.a0_model_conf, text)
+        text = self._truncate_text(text)
 
         resp = embedding(model=self.model_name, input=[text], **self.kwargs)
         item = resp.data[0]  # type: ignore
