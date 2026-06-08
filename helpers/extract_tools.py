@@ -3,6 +3,7 @@ from .dirty_json import DirtyJson
 import regex, re
 from helpers.modules import load_classes_from_file, load_classes_from_folder # keep here for backwards compatibility
 from typing import Any
+from helpers.model_output import normalize_tool_request as _normalize_tool_request
 
 def json_parse_dirty(json: str) -> dict[str, Any] | None:
     if not json or not isinstance(json, str):
@@ -21,28 +22,15 @@ def json_parse_dirty(json: str) -> dict[str, Any] | None:
 
 
 def normalize_tool_request(tool_request: Any) -> tuple[str, dict]:
-    if not isinstance(tool_request, dict):
-        raise ValueError("Tool request must be a dictionary")
-    tool_name = tool_request.get("tool_name")
-    if not tool_name or not isinstance(tool_name, str):
-        tool_name = tool_request.get("tool")
-    if not tool_name or not isinstance(tool_name, str):
-        raise ValueError("Tool request must have a tool_name (type string) field")
-    tool_args = tool_request.get("tool_args")
-    if not isinstance(tool_args, dict):
-        tool_args = tool_request.get("args")
-    if not isinstance(tool_args, dict):
-        raise ValueError("Tool request must have a tool_args (type dictionary) field")
-    tool_args = dict(tool_args)
-    if ":" in tool_name:
-        tool_name, action = tool_name.split(":", 1)
-        if not tool_name or not action:
-            raise ValueError("tool_name method suffix must include tool and action")
-        tool_args.setdefault("action", action)
-    method = tool_args.get("method")
-    if "action" not in tool_args and isinstance(method, str) and method:
-        tool_args["action"] = method
-    return tool_name, tool_args
+    """Normalize a model-emitted tool request into Agent Zero's canonical tuple.
+
+    This compatibility facade preserves the historical public API while using
+    the model-output parser registry under the hood. Native A0 JSON remains the
+    first parser, with provider-native shapes such as OpenAI `tool_calls` added
+    as conservative fallbacks.
+    """
+
+    return _normalize_tool_request(tool_request)
 
 
 def extract_json_root_string(content: str) -> str | None:
