@@ -366,6 +366,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
         result = ChatGenerationResult()
         call_kwargs = _prepare_chat_call_kwargs({**self.kwargs, **kwargs})
 
+        tool_call_accumulator = _StreamingToolCallAccumulator()
         for chunk in completion(
             model=self.model_name,
             messages=msgs,
@@ -374,7 +375,7 @@ class LiteLLMChatWrapper(SimpleChatModel):
             **call_kwargs,
         ):
             # parse chunk
-            parsed = _parse_chunk(chunk) # chunk parsing
+            parsed = _parse_chunk(chunk, tool_call_accumulator) # chunk parsing
             output = result.add_chunk(parsed) # chunk processing
 
             # Only yield chunks with non-None content
@@ -405,9 +406,10 @@ class LiteLLMChatWrapper(SimpleChatModel):
             stop=stop,
             **call_kwargs,
         )
+        tool_call_accumulator = _StreamingToolCallAccumulator()
         async for chunk in response:  # type: ignore
             # parse chunk
-            parsed = _parse_chunk(chunk) # chunk parsing
+            parsed = _parse_chunk(chunk, tool_call_accumulator) # chunk parsing
             output = result.add_chunk(parsed) # chunk processing
 
             # Only yield chunks with non-None content
@@ -474,10 +476,11 @@ class LiteLLMChatWrapper(SimpleChatModel):
                     # iterate over chunks
                     stop_response: str | None = None
                     try:
+                        tool_call_accumulator = _StreamingToolCallAccumulator()
                         async for chunk in _completion:  # type: ignore
                             got_any_chunk = True
                             # parse chunk
-                            parsed = _parse_chunk(chunk)
+                            parsed = _parse_chunk(chunk, tool_call_accumulator)
                             output = result.add_chunk(parsed)
 
                             # collect reasoning delta and call callbacks
@@ -685,7 +688,91 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
-def _parse_chunk(chunk: Any) -> ChatChunk:
+class _StreamingToolCallAccumulator:
+    """Accumulate provider-native streamed tool-call deltas per response stream."""
+
+    def __init__(self) -> None:
+        self._tool_calls: dict[int, dict[str, Any]] = {}
+        self._emitted: set[int] = set()
+
+    def add_tool_calls(self, tool_calls: Any) -> Any | None:
+        if not isinstance(tool_calls, list) or not tool_calls:
+            return None
+
+        completed: list[dict[str, Any]] = []
+        for position, tool_call in enumerate(tool_calls):
+            index = _field(tool_call, "index", position)
+            if not isinstance(index, int):
+                index = position
+            if index in self._emitted:
+                continue
+
+            state = self._tool_calls.setdefault(
+                index,
+                {"id": None, "type": None, "function": {"name": None, "arguments": ""}},
+            )
+
+            call_id = _field(tool_call, "id")
+            if call_id:
+                state["id"] = call_id
+            call_type = _field(tool_call, "type")
+            if call_type:
+                state["type"] = call_type
+
+            function = _field(tool_call, "function")
+            if isinstance(function, dict) or function is not None:
+                name = _field(function, "name")
+                if name:
+                    state["function"]["name"] = name
+
+                arguments = _field(function, "arguments")
+                if isinstance(arguments, dict):
+                    state["function"]["arguments"] = arguments
+                elif isinstance(arguments, str):
+                    current = state["function"].get("arguments")
+                    state["function"]["arguments"] = (
+                        (current if isinstance(current, str) else "") + arguments
+                    )
+
+            completed_call = self._completed_call(state)
+            if completed_call is not None:
+                completed.append(completed_call)
+                self._emitted.add(index)
+
+        return completed or None
+
+    def _completed_call(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        function = state.get("function") or {}
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+
+        arguments = function.get("arguments", "")
+        if isinstance(arguments, dict):
+            args = dict(arguments)
+        elif isinstance(arguments, str):
+            if not arguments.strip():
+                return None
+            try:
+                args = json.loads(arguments)
+            except Exception:
+                return None
+            if not isinstance(args, dict):
+                return None
+        else:
+            return None
+
+        completed: dict[str, Any] = {"function": {"name": name, "arguments": args}}
+        if state.get("id"):
+            completed["id"] = state["id"]
+        if state.get("type"):
+            completed["type"] = state["type"]
+        return completed
+
+
+def _parse_chunk(
+    chunk: Any, tool_call_accumulator: _StreamingToolCallAccumulator | None = None
+) -> ChatChunk:
     choice = chunk["choices"][0]
     delta = _field(choice, "delta", {}) or {}
     message = _field(choice, "message", {}) or _field(_field(choice, "model_extra", {}) or {}, "message", {}) or {}
@@ -701,8 +788,14 @@ def _parse_chunk(chunk: Any) -> ChatChunk:
 
     if not response_delta:
         for candidate in (delta, message):
+            tool_calls = _field(candidate, "tool_calls")
+            if tool_call_accumulator is not None and tool_calls is not None:
+                tool_calls = tool_call_accumulator.add_tool_calls(tool_calls)
+                if tool_calls is None:
+                    continue
+
             provider_tool_shape = {
-                "tool_calls": _field(candidate, "tool_calls"),
+                "tool_calls": tool_calls,
                 "function_call": _field(candidate, "function_call"),
             }
             if provider_tool_shape["tool_calls"] is None:

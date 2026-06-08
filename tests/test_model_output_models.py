@@ -41,3 +41,59 @@ def test_parse_chunk_preserves_provider_reasoning_field_alias() -> None:
     )
 
     assert parsed == {"response_delta": "answer", "reasoning_delta": "why"}
+
+
+def test_parse_chunk_accumulates_streaming_openai_tool_call_fragments() -> None:
+    accumulator = models._StreamingToolCallAccumulator()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "response", "arguments": ""},
+                            }
+                        ]
+                    },
+                    "message": {},
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '{"text":'}}
+                        ]
+                    },
+                    "message": {},
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '"ok"}'}}
+                        ]
+                    },
+                    "message": {},
+                }
+            ]
+        },
+    ]
+
+    parsed = [models._parse_chunk(chunk, accumulator) for chunk in chunks]
+
+    assert parsed[0] == {"response_delta": "", "reasoning_delta": ""}
+    assert parsed[1] == {"response_delta": "", "reasoning_delta": ""}
+    assert parsed[2] == {
+        "reasoning_delta": "",
+        "response_delta": '{"tool_name": "response", "tool_args": {"text": "ok"}}',
+    }
