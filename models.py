@@ -31,7 +31,7 @@ from helpers.extension import extensible  # extensible: allows plugins to interc
 from helpers.model_output import (
     ModelOutputStreamState,
     apply_structured_output_kwargs,
-    parse_tool_request,
+    parse_tool_requests,
 )
 
 from langchain_core.language_models.chat_models import SimpleChatModel
@@ -804,9 +804,12 @@ def _parse_chunk(
                 provider_tool_shape.pop("function_call")
             if not provider_tool_shape:
                 continue
-            request = parse_tool_request(provider_tool_shape)
-            if request is not None:
-                response_delta = json.dumps(request.as_dict(), ensure_ascii=False)
+            requests = parse_tool_requests(provider_tool_shape)
+            if requests:
+                response_delta = "\n".join(
+                    json.dumps(request.as_dict(), ensure_ascii=False)
+                    for request in requests
+                )
                 break
 
     return ChatChunk(reasoning_delta=reasoning_delta, response_delta=response_delta)

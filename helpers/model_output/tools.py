@@ -58,31 +58,46 @@ class OpenAIToolCallParser:
         if not isinstance(tool_calls, list) or not tool_calls:
             return ToolParseResult(parser_name=self.name)
 
-        first_call = tool_calls[0]
-        function = _field(first_call, "function")
-        if function is None:
-            return ToolParseResult(parser_name=self.name)
+        requests: list[NormalizedToolRequest] = []
+        for tool_call in tool_calls:
+            function = _field(tool_call, "function")
+            if function is None:
+                return ToolParseResult(
+                    error=ValueError("OpenAI tool call must include a function"),
+                    parser_name=self.name,
+                )
 
-        name = _field(function, "name")
-        if not isinstance(name, str) or not name:
-            return ToolParseResult(parser_name=self.name)
+            name = _field(function, "name")
+            if not isinstance(name, str) or not name:
+                return ToolParseResult(
+                    error=ValueError("OpenAI tool call function must include a name"),
+                    parser_name=self.name,
+                )
 
-        arguments = _field(function, "arguments", {})
-        args: dict[str, Any]
-        if isinstance(arguments, dict):
-            args = dict(arguments)
-        elif isinstance(arguments, str):
-            args = _parse_arguments_string(arguments)
-        else:
-            return ToolParseResult(
-                error=ValueError("OpenAI tool call arguments must be a dict or string"),
-                parser_name=self.name,
+            arguments = _field(function, "arguments", {})
+            args: dict[str, Any]
+            if isinstance(arguments, dict):
+                args = dict(arguments)
+            elif isinstance(arguments, str):
+                try:
+                    args = _parse_arguments_string(arguments)
+                except ValueError as exc:
+                    return ToolParseResult(error=exc, parser_name=self.name)
+            else:
+                return ToolParseResult(
+                    error=ValueError("OpenAI tool call arguments must be a dict or string"),
+                    parser_name=self.name,
+                )
+
+            requests.append(
+                normalize_native_tool_request(
+                    {"tool_name": name, "tool_args": args}, source=self.name
+                )
             )
 
         return ToolParseResult(
-            request=normalize_native_tool_request(
-                {"tool_name": name, "tool_args": args}, source=self.name
-            ),
+            request=requests[0] if len(requests) == 1 else None,
+            requests=requests,
             parser_name=self.name,
         )
 
@@ -96,12 +111,18 @@ class FunctionCallParser:
             return ToolParseResult(parser_name=self.name)
         name = _field(function, "name")
         if not isinstance(name, str) or not name:
-            return ToolParseResult(parser_name=self.name)
+            return ToolParseResult(
+                error=ValueError("function_call must include a name"),
+                parser_name=self.name,
+            )
         arguments = _field(function, "arguments", {})
         if isinstance(arguments, dict):
             args = dict(arguments)
         elif isinstance(arguments, str):
-            args = _parse_arguments_string(arguments)
+            try:
+                args = _parse_arguments_string(arguments)
+            except ValueError as exc:
+                return ToolParseResult(error=exc, parser_name=self.name)
         else:
             return ToolParseResult(
                 error=ValueError("function_call arguments must be a dict or string"),
@@ -186,11 +207,24 @@ def normalize_tool_request(tool_request: Any) -> tuple[str, dict[str, Any]]:
     result = _DEFAULT_REGISTRY.parse(tool_request)
     if result.request is not None:
         return result.request.as_tuple()
+    if result.requests:
+        return result.requests[0].as_tuple()
     if result.error is not None:
         raise result.error
     raise ValueError("Tool request must have a tool_name (type string) field")
 
 
-def parse_tool_request(tool_request: Any) -> NormalizedToolRequest | None:
+def parse_tool_requests(tool_request: Any) -> list[NormalizedToolRequest]:
     result = _DEFAULT_REGISTRY.parse(tool_request)
-    return result.request
+    if result.requests is not None:
+        return list(result.requests)
+    if result.request is not None:
+        return [result.request]
+    if result.error is not None:
+        raise result.error
+    return []
+
+
+def parse_tool_request(tool_request: Any) -> NormalizedToolRequest | None:
+    requests = parse_tool_requests(tool_request)
+    return requests[0] if requests else None

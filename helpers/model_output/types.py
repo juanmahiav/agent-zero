@@ -38,12 +38,13 @@ class ToolParseResult:
     """Result returned by a tool-output parser."""
 
     request: NormalizedToolRequest | None = None
+    requests: list[NormalizedToolRequest] | None = None
     error: Exception | None = None
     parser_name: str = ""
 
     @property
     def matched(self) -> bool:
-        return self.request is not None
+        return self.request is not None or bool(self.requests)
 
 
 class ToolOutputParser(Protocol):
