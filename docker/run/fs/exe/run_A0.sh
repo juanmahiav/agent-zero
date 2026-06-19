@@ -1,5 +1,7 @@
 #!/bin/bash
 
+export GIT_PAGER=cat
+
 . "/ins/setup_venv.sh" "$@"
 . "/ins/copy_A0.sh" "$@"
 

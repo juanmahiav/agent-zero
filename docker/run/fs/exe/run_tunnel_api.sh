@@ -1,5 +1,7 @@
 #!/bin/bash
 
+export GIT_PAGER=cat
+
 # Wait until run_tunnel.py exists
 echo "Starting tunnel API..."
 
